@@ -22,7 +22,9 @@ coco = "coco.main:main"
 coco-admin = "coco.admin:main"
 
 [project.optional-dependencies]
+video = ["av>=19.1.0"]
 dev = [
+    "av>=19.1.0",
     "pyright>=1.1.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.24.0",

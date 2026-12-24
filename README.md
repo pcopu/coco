@@ -576,6 +576,32 @@ sudo coco-admin remove-user 123456789
 
 ## Current Limits
 
+### Experimental same-turn video reads
+
+Install the `video` extra on a Linux controller and set `COCO_DYNAMIC_VIDEO=1`
+before starting CoCo. Requires an App Server supporting experimental
+[`dynamicTools`](https://developers.openai.com/codex/app-server) (tested with
+0.180.0) and a model/provider accepting image and audio function results.
+Default off. In a new Telegram topic use `/start`, select a local folder and
+tap **Start Fresh** if the session picker appears. Typing the button label
+or sending `/start` in an already-bound topic does not retrofit old threads.
+
+Attach an MP4, MOV, MKV or WebM and ask e.g. "What changed between 5s and
+8s? What did the speaker say then?" The active turn requests timestamped
+JPEGs and/or mono WAV segments from a constrained local decoder via
+`inspect_clip`. There is no separate model request, raw path argument or
+MCP service. This is not a native MP4 input type: requested media leaves
+the host for the configured provider and may persist in Codex history.
+
+Each reference lasts 30 minutes or until restart (64 references, oldest
+evicted first). It requires an unchanged local file and one unambiguous
+topic binding. The model may inspect at most 30 seconds and 12 frames
+per call, 8 calls and 12 MiB of returned media per turn. Coverage is not
+guaranteed. Normal download limits, sandbox and approval settings apply.
+Disable the flag and restart to restore the default path-based flow.
+
+### Other limits
+
 Still intentionally not done:
 
 - automatic controller failover/failback

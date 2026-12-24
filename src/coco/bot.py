@@ -48,6 +48,7 @@ from telegram.ext import (
 )
 
 from .codex_app_server import CodexAppServerError, codex_app_server_client
+from . import dynamic_video
 from .config import config
 from .codex_trust import ensure_codex_project_trust
 from .controller_rpc import (
@@ -11011,6 +11012,13 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if dynamic_video.enabled() and is_video_document and (
+        suffix != ".webm" or (document.mime_type or "").lower().startswith("video/")
+    ):
+        await _forward_local_clip(
+            message, context, user.id, thread_id, chat_id, topic_ownership, file_path, pending_steer_target
+        )
+        return
     if is_audio_document:
         prompt_text = _build_document_prompt(file_path=file_path, caption=message.caption)
         await _forward_topic_text_message(
@@ -11133,6 +11141,21 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def _forward_local_clip(
+    message, context, user_id: int, thread_id: int | None, chat_id: int | None,
+    owner: TopicOwnership | None, path: Path, steer_target,
+) -> None:
+    if steer_target or not owner or thread_id in (None, GENERAL_TOPIC_THREAD_ID) or not chat_id:
+        await safe_reply(message, "❌ Send the video directly to a bound local Codex topic.")
+        return
+    caption = (message.caption or "").strip()
+    await _forward_topic_text_message(
+        message=message, context=context, user_id=user_id, thread_id=thread_id,
+        chat_id=chat_id, text=f"[Video] {caption or 'Describe this video.'}",
+        local_clip=(path, owner),
+    )
+
+
 async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle Telegram videos by saving locally and forwarding a path hint."""
     chat = update.effective_chat
@@ -11246,6 +11269,11 @@ async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if dynamic_video.enabled():
+        await _forward_local_clip(
+            message, context, user.id, thread_id, chat_id, topic_ownership, file_path, pending_steer_target
+        )
+        return
     prompt_text = _build_video_prompt(file_path=file_path, caption=message.caption)
     await _forward_topic_text_message(
         message=message,
@@ -11278,6 +11306,7 @@ async def _forward_topic_text_message(
     thread_id: int | None,
     chat_id: int | None,
     text: str,
+    local_clip: tuple[Path, TopicOwnership] | None = None,
     response_mode: str = "text",
     persist_response_mode: bool = True,
     anonymous_fallback: bool = False,
@@ -11339,6 +11368,9 @@ async def _forward_topic_text_message(
             return
 
     if pending_steer_target is not None:
+        if local_clip:
+            await safe_reply(message, "❌ Local video requests cannot be redirected.")
+            return
         return await _dispatch_pending_dashboard_steer(
             message=message,
             chat_id=chat_id,
@@ -11586,6 +11618,32 @@ async def _forward_topic_text_message(
                 thread_id,
                 wid,
             )
+            return
+
+    if local_clip:
+        path, owner = local_clip
+        codex_id = owner.codex_thread_id
+        if (
+            owner != topic_ownership or chat_id is None or caller_user_id != user_id
+            or _remote_attachment_ingress_error(owner, attachment_type="video")
+            or session_manager.find_users_for_codex_thread(codex_id) != [(user_id, chat_id, wid, thread_id)]
+        ):
+            await safe_reply(message, "❌ Video reads require a single local binding. Please resend.")
+            return
+        if not await dynamic_video.supported(codex_id, config.sessions_path):
+            await safe_reply(
+                message,
+                "This thread has no inspect_clip tool. /start does not reset a bound topic. "
+                "In a new topic use /start, select a local folder, and tap Start Fresh if prompted.",
+            )
+            return
+        try:
+            text = await dynamic_video.attach(dynamic_video.Scope(user_id, chat_id, thread_id, owner), path, text)
+        except (OSError, ValueError, TimeoutError, RuntimeError):
+            await safe_reply(message, "❌ Could not inspect this video. Check the file and container format.")
+            return
+        if not is_topic_ownership_current(user_id, thread_id, chat_id, owner):
+            await safe_reply(message, "❌ Topic changed during video inspection. Please resend.")
             return
 
     direct_goal_action, direct_goal_text = _parse_direct_goal_request(text)
@@ -17040,6 +17098,24 @@ async def _handle_codex_app_server_request(
 ) -> dict[str, object] | None:
     """Handle app-server request callbacks (approvals, request_user_input)."""
     thread_id = params.get("threadId")
+    if method == "item/tool/call" and params.get("tool") == dynamic_video.TOOL:
+        if source_machine_id or not isinstance(thread_id, str) or not thread_id:
+            return dynamic_video.failure("Video reads require a local Codex thread.")
+
+        def authorized(clip: dynamic_video.Clip) -> bool:
+            scope = clip.scope
+            owner = scope.owner
+            return (
+                is_user_allowed(scope.sender)
+                and config.is_group_allowed(scope.chat)
+                and not _remote_attachment_ingress_error(owner, attachment_type="video")
+                and is_topic_ownership_current(scope.sender, scope.thread, scope.chat, owner)
+                and session_manager.find_users_for_codex_thread(thread_id)
+                == [(scope.sender, scope.chat, owner.window_id, scope.thread)]
+                and codex_app_server_client.get_active_turn_id(thread_id) == params.get("turnId")
+            )
+
+        return await dynamic_video.handle(params, authorized)
     bindings = (
         _find_codex_thread_bindings_for_source(
             thread_id,
