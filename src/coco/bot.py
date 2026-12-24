@@ -179,6 +179,7 @@ from .handlers.looper import (
     start_looper,
     stop_looper,
 )
+from . import native_media
 from .handlers.message_queue import (
     capture_topic_ownership,
     cancel_topic_delivery,
@@ -6009,6 +6010,7 @@ async def _dispatch_next_queued_input(
             src_chat_id,
             src_message_id,
             topic_ownership=queued_item.topic_ownership,
+            attachment=queued_item.attachment,
         )
         raise
 
@@ -6061,6 +6063,8 @@ async def _dispatch_next_queued_input(
             text=queued_text,
             force_new_turn=True,
             dispatch_state=dispatch_state,
+            **({"structured_inputs": queued_item.attachment.inputs(queued_text),
+                "topic_ownership": queued_item.topic_ownership} if queued_item.attachment else {}),
         )
     except BaseException as exc:
         active_writer_exception = session_manager.is_codex_active_writer_error(exc)
@@ -6075,6 +6079,7 @@ async def _dispatch_next_queued_input(
                 src_chat_id,
                 src_message_id,
                 topic_ownership=queued_item.topic_ownership,
+                attachment=queued_item.attachment,
             )
         if isinstance(exc, asyncio.CancelledError):
             raise
@@ -6123,6 +6128,7 @@ async def _dispatch_next_queued_input(
                 src_chat_id,
                 src_message_id,
                 topic_ownership=queued_item.topic_ownership,
+                attachment=queued_item.attachment,
             )
         await sync_queued_topic_dock(
             bot,
@@ -10844,6 +10850,27 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     prompt = _pick_image_prompt(update.message.caption)
 
+    if (
+        config.session_provider == "codex"
+        and pending_steer_target is None
+        and (
+            session_manager.is_window_external_turn_active(wid)
+            or queued_topic_input_count(session_user_id, thread_id, chat_id)
+            or _is_queued_topic_drain_active(session_user_id, thread_id, chat_id)
+        )
+    ):
+        await _forward_topic_text_message(
+            message=update.message,
+            context=context,
+            user_id=user.id,
+            thread_id=thread_id,
+            chat_id=chat_id,
+            text=f"[Photo] {prompt}",
+            attachment=native_media.NativeAttachment("image", file_path),
+            attachment_owner=topic_ownership,
+        )
+        return
+
     await update.message.chat.send_action(ChatAction.TYPING)
     clear_status_msg_info(session_user_id, thread_id, chat_id)
 
@@ -11282,6 +11309,8 @@ async def _forward_topic_text_message(
     persist_response_mode: bool = True,
     anonymous_fallback: bool = False,
     pending_steer_target: _PendingDashboardSteerTarget | None = None,
+    attachment: native_media.NativeAttachment | None = None,
+    attachment_owner: TopicOwnership | None = None,
 ) -> _TopicTextForwardResult | None:
     """Forward one text prompt through the normal topic/session path.
 
@@ -11339,6 +11368,9 @@ async def _forward_topic_text_message(
             return
 
     if pending_steer_target is not None:
+        if attachment:
+            await safe_reply(message, "❌ Native attachments cannot be redirected.")
+            return
         return await _dispatch_pending_dashboard_steer(
             message=message,
             chat_id=chat_id,
@@ -11519,6 +11551,9 @@ async def _forward_topic_text_message(
         )
         return
 
+    if attachment and attachment_owner != topic_ownership:
+        await safe_reply(message, "❌ Topic changed. Resend the attachment.")
+        return
     if persist_response_mode:
         session_manager.set_topic_response_mode(
             user_id,
@@ -11636,6 +11671,7 @@ async def _forward_topic_text_message(
             source_chat_id,
             message.message_id,
             topic_ownership=topic_ownership,
+            **({"attachment": attachment} if attachment else {}),
         )
         await _set_hourglass_reaction(message)
         await sync_queued_topic_dock(
@@ -11689,6 +11725,7 @@ async def _forward_topic_text_message(
         window_id=wid,
         text=text,
         topic_ownership=topic_ownership,
+        **({"structured_inputs": attachment.inputs(text)} if attachment else {}),
     )
     if not success:
         await asyncio.gather(*ack_tasks, return_exceptions=True)
@@ -11713,6 +11750,7 @@ async def _forward_topic_text_message(
                 source_chat_id,
                 message.message_id,
                 topic_ownership=topic_ownership,
+                **({"attachment": attachment} if attachment else {}),
             )
             await _set_hourglass_reaction(message)
             await sync_queued_topic_dock(
