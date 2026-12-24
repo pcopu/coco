@@ -21,10 +21,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Install dependencies with the sandbox-readable Ubuntu interpreter
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install -e '.[dev]'
+          /usr/bin/python3.12 -m venv --without-pip .venv
+          python -m pip --python .venv install -e '.[dev]'
       - name: Run isolated suite
         run: .venv/bin/python scripts/run_tests.py ${{ matrix.suite }} --artifacts /tmp/coco-ci-tests -q
       - name: Retain protocol traces on failure
