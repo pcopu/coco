@@ -566,6 +566,17 @@ Current default paths:
 - node registry: `$COCO_DIR/nodes.json`
 - Codex sessions: `~/.codex/sessions`
 
+If Telegram says an attachment is too large to download, send a smaller file.
+The [cloud Bot API](https://core.telegram.org/bots/api#getfile) has a 20 MB
+download limit even when a video is sent as a document. Compress or trim it
+before resending. A self-hosted Bot API server can have different limits.
+For other download failures, CoCo asks you to resend it without showing the
+download URL or local path. Failed downloads are not forwarded to Codex.
+
+For WebM files sent as documents, CoCo uses Telegram's MIME type:
+`video/webm` gets a video prompt, while `audio/webm` and files with an unknown
+or missing MIME type keep the document prompt.
+
 ## Admin
 
 ```bash
