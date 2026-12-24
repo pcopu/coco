@@ -508,6 +508,15 @@ Assistant commands like `/clear`, `/compact`, `/cost`, and `/help` are forwarded
 
 ## Shell and Agent CLI
 
+Set `COCO_NATIVE_AUDIO=1` and restart to send Telegram voice notes, audio
+and audio documents as Codex `localAudio` in bound local topics. Supported
+formats: WAV, MP3, M4A, OGG and audio WebM. Unlike local transcription, this
+sends the original recording to the configured model provider and keeps the
+download for queued turns. Use a trusted audio-capable provider. CoCo checks
+both turn schemas at first use; restart after upgrading Codex. Unsupported
+inputs fail visibly instead of silently transcribing. Unset to restore the
+default transcription path.
+
 The Telegram slash surface is mirrored by a local CLI so agents and cron jobs
 can inspect or act on the currently bound topic without clicking through
 Telegram UI.

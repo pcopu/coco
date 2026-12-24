@@ -11039,6 +11039,13 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     await message.chat.send_action(ChatAction.TYPING)
     if is_audio_document:
+        if native_media.audio_enabled() and (
+            suffix != ".webm" or (document.mime_type or "").lower().startswith("audio/")
+        ):
+            await _forward_native_audio(
+                message, context, user.id, thread_id, chat_id, topic_ownership, file_path
+            )
+            return
         prompt_text = _build_document_prompt(file_path=file_path, caption=message.caption)
         await _forward_topic_text_message(
             message=message,
@@ -11979,8 +11986,46 @@ async def _dispatch_coco_control_action(
     await _set_eyes_reaction(message)
 
 
+async def _forward_native_audio(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    thread_id: int | None,
+    chat_id: int | None,
+    owner: TopicOwnership | None,
+    path: Path,
+) -> None:
+    if not owner or thread_id in (None, GENERAL_TOPIC_THREAD_ID) or config.session_provider != "codex":
+        await safe_reply(message, "❌ Send audio directly to a bound local Codex topic.")
+        return
+    error = _remote_attachment_ingress_error(owner, attachment_type="audio")
+    if error:
+        await safe_reply(message, error)
+        return
+    if path.suffix.lower() not in {".wav", ".m4a", ".mp3", ".webm", ".ogg"}:
+        await safe_reply(message, "❌ Unsupported native audio format. Send WAV, MP3, M4A, OGG or WebM audio.")
+        return
+    try:
+        supported = await asyncio.to_thread(
+            native_media.supports_audio, codex_app_server_client._resolve_codex_binary()
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError):
+        await safe_reply(message, "❌ Codex audio schema check failed. No transcription used.")
+        return
+    if not supported:
+        await safe_reply(message, "❌ Codex lacks localAudio. Upgrade and restart. No transcription used.")
+        return
+    caption = (getattr(message, "caption", None) or "").strip()
+    await _forward_topic_text_message(
+        message=message, context=context, user_id=user_id, thread_id=thread_id,
+        chat_id=chat_id, text=f"[Audio] {caption or 'Listen to this recording and respond.'}",
+        attachment=native_media.NativeAttachment("audio", path),
+        attachment_owner=owner,
+    )
+
+
 async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle Telegram voice/audio messages with local transcription."""
+    """Handle Telegram voice and audio, with transcription the default."""
     chat = update.effective_chat
     if not _is_chat_allowed(chat):
         if update.message:
@@ -12081,6 +12126,19 @@ async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 return
             session_manager.set_group_chat_id(control.user_id, thread_id, chat_id)
             audio_session_user_id = control.user_id
+    native_owner = None
+    if native_media.audio_enabled():
+        if pending_steer_target or thread_id in (None, GENERAL_TOPIC_THREAD_ID):
+            await safe_reply(message, "❌ Send audio directly to a bound local Codex topic.")
+            return
+        native_owner = capture_topic_ownership(audio_session_user_id, thread_id, chat_id)
+        if not native_owner:
+            await safe_reply(message, "❌ Bind a local Codex topic before sending audio.")
+            return
+        error = _remote_attachment_ingress_error(native_owner, attachment_type="audio")
+        if error:
+            await safe_reply(message, error)
+            return
     selected_profile = get_default_transcription_profile()
 
     tg_file = await media.get_file()
@@ -12088,6 +12146,11 @@ async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if native_owner:
+        await _forward_native_audio(
+            message, context, user.id, thread_id, chat_id, native_owner, file_path
+        )
+        return
     bootstrap_handle = begin_transcription_bootstrap(profile=selected_profile)
     if bootstrap_handle is not None:
         await safe_reply(

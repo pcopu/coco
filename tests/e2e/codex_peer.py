@@ -16,6 +16,15 @@ import time
 import uuid
 
 ROOT = Path(os.environ["COCO_E2E_ROOT"])
+if sys.argv[1:3] == ["app-server", "generate-json-schema"]:
+    directory = Path(sys.argv[sys.argv.index("--out") + 1]) / "v2"
+    directory.mkdir()
+    variant = {"properties": {"type": {"enum": ["localAudio"]}}}
+    schema = {"definitions": {"UserInput": {"oneOf": [variant]}}}
+    for method in ("TurnStart", "TurnSteer"):
+        (directory / f"{method}Params.json").write_text(json.dumps(schema))
+    sys.exit(0)
+
 LOCK = threading.RLock()
 STATE_PATH = ROOT / "peer-state.json"
 STATE = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {"threads": {}, "goals": {}}
