@@ -35,7 +35,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ReactionEmoji
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -10167,6 +10167,10 @@ def _pick_video_suffix(media: object) -> str:
     return mime_map.get(mime_type, ".mp4")
 
 
+def _document_mime_type(media: object) -> str:
+    return str(getattr(media, "mime_type", "") or "").partition(";")[0].strip().lower()
+
+
 def _pick_document_suffix(media: object) -> str:
     """Infer a useful local file extension for Telegram documents."""
     file_name = str(getattr(media, "file_name", "") or "").strip()
@@ -10178,7 +10182,7 @@ def _pick_document_suffix(media: object) -> str:
         if suffix:
             return suffix
 
-    mime_type = str(getattr(media, "mime_type", "") or "").strip().lower()
+    mime_type = _document_mime_type(media)
     if mime_type == "application/pdf":
         return ".pdf"
     if mime_type in {"application/zip", "application/x-zip-compressed"}:
@@ -10218,6 +10222,24 @@ def _pick_document_suffix(media: object) -> str:
     if mime_type == "video/x-matroska":
         return ".mkv"
     return ".bin"
+
+
+async def _download_telegram_attachment(message, media, file_path: Path) -> bool:
+    """Report expected download failures without exposing URLs or local paths."""
+    try:
+        telegram_file = await media.get_file()
+        await telegram_file.download_to_drive(file_path)
+    except (TelegramError, OSError) as exc:
+        feedback = "❌ Telegram attachment download failed. Please resend the file."
+        if isinstance(exc, TelegramError) and re.search(
+            r"\bfile (?:is )?too (?:big|large)\b", str(exc), re.IGNORECASE
+        ):
+            feedback = "❌ Telegram rejected the download: file too large. Please send a smaller file."
+            if config.telegram_base_url.rstrip("/") == "https://api.telegram.org/bot":
+                feedback += " The Telegram cloud Bot API download limit is 20 MB."
+        await safe_reply(message, feedback)
+        return False
+    return True
 
 
 def _build_document_prompt(*, file_path: Path, caption: str | None) -> str:
@@ -10835,12 +10857,12 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Download the highest-resolution photo
     photo = update.message.photo[-1]
-    tg_file = await photo.get_file()
 
     # Save to the active CoCo runtime dir under images/<timestamp>_<file_unique_id>.jpg
     filename = f"{int(time.time())}_{photo.file_unique_id}.jpg"
     file_path = _IMAGES_DIR / filename
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(update.message, photo, file_path):
+        return
 
     prompt = _pick_image_prompt(update.message.caption)
 
@@ -10916,6 +10938,11 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     is_image_document = _is_supported_image_document_suffix(suffix)
     is_audio_document = _is_supported_audio_document_suffix(suffix)
     is_video_document = _is_supported_video_document_suffix(suffix)
+    if suffix == ".webm":
+        mime_type = _document_mime_type(document)
+        is_audio_document = mime_type == "audio/webm"
+        is_video_document = mime_type == "video/webm"
+        is_document = not (is_audio_document or is_video_document)
     if not is_document and not is_archive and not is_image_document and not is_audio_document and not is_video_document:
         await safe_reply(
             message,
@@ -11006,9 +11033,9 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await safe_reply(message, remote_attachment_error)
         return
 
-    tg_file = await document.get_file()
     file_path = _DOCUMENTS_DIR / f"{int(time.time())}_{document.file_unique_id}{suffix}"
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(message, document, file_path):
+        return
 
     await message.chat.send_action(ChatAction.TYPING)
     if is_audio_document:
@@ -11241,9 +11268,9 @@ async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(message, remote_attachment_error)
         return
 
-    tg_file = await video.get_file()
     file_path = _VIDEOS_DIR / f"{int(time.time())}_{video.file_unique_id}{_pick_video_suffix(video)}"
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(message, video, file_path):
+        return
 
     await message.chat.send_action(ChatAction.TYPING)
     prompt_text = _build_video_prompt(file_path=file_path, caption=message.caption)
@@ -12045,9 +12072,9 @@ async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             audio_session_user_id = control.user_id
     selected_profile = get_default_transcription_profile()
 
-    tg_file = await media.get_file()
     file_path = _AUDIO_DIR / f"{int(time.time())}_{media.file_unique_id}{_pick_audio_suffix(media)}"
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(message, media, file_path):
+        return
 
     await message.chat.send_action(ChatAction.TYPING)
     bootstrap_handle = begin_transcription_bootstrap(profile=selected_profile)
