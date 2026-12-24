@@ -168,6 +168,7 @@ from .handlers.autoresearch import (
     run_autoresearch_now,
     set_autoresearch_outcome,
 )
+from . import native_video
 from .handlers.looper import (
     LOOPER_DEFAULT_INTERVAL_SECONDS,
     LOOPER_MAX_INTERVAL_SECONDS,
@@ -11011,6 +11012,16 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if (
+        native_video.enabled()
+        and is_video_document
+        and (suffix != ".webm" or (document.mime_type or "").lower().startswith("video/"))
+    ):
+        await _hosted_video_reply(
+            message, context, user.id, thread_id, chat_id, topic_ownership, file_path,
+            pending_steer_target, message.caption,
+        )
+        return
     if is_audio_document:
         prompt_text = _build_document_prompt(file_path=file_path, caption=message.caption)
         await _forward_topic_text_message(
@@ -11133,6 +11144,35 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def _hosted_video_reply(
+    message, context, user_id: int, thread_id: int | None, chat_id: int | None,
+    owner: TopicOwnership | None, path: Path, steer_target, question: str | None,
+) -> None:
+    if (
+        steer_target or not owner or thread_id in (None, GENERAL_TOPIC_THREAD_ID)
+        or _remote_attachment_ingress_error(owner, attachment_type="video")
+    ):
+        await safe_reply(message, "❌ Send hosted videos directly to a bound local topic.")
+        return
+    if session_manager.get_window_mention_only(owner.window_id) and not _text_mentions_bot_username(
+        question or "", _resolve_bot_username(context)
+    ):
+        return
+    if capture_topic_ownership(user_id, thread_id, chat_id) != owner:
+        await safe_reply(message, "❌ Topic changed before video upload. Please resend.")
+        return
+    try:
+        result = await native_video.analyze_video(path, (question or "").strip() or "Analyze this video.")
+    except RuntimeError as exc:
+        await safe_reply(message, f"❌ {exc} No local frame extraction or transcription used.")
+        return
+    for offset in range(0, len(result), 3000):
+        if capture_topic_ownership(user_id, thread_id, chat_id) != owner:
+            await safe_reply(message, "❌ Topic changed during analysis. Result withheld.")
+            return
+        await safe_reply(message, "[Hosted video · standalone]\n" + result[offset:offset + 3000])
+
+
 async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle Telegram videos by saving locally and forwarding a path hint."""
     chat = update.effective_chat
@@ -11246,6 +11286,12 @@ async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if native_video.enabled():
+        await _hosted_video_reply(
+            message, context, user.id, thread_id, chat_id, topic_ownership, file_path,
+            pending_steer_target, message.caption,
+        )
+        return
     prompt_text = _build_video_prompt(file_path=file_path, caption=message.caption)
     await _forward_topic_text_message(
         message=message,

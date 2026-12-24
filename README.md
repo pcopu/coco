@@ -478,6 +478,11 @@ By default under `~/.coco`, with Codex session state continuing to live in
 
 ## Primary Commands
 
+Video messages normally forward a local path. An optional [hosted video
+reader](doc/hosted-video.md) sends the full clip and caption to an explicitly
+configured Responses provider instead. It runs outside the Codex thread.
+The feature and its separate Sub2API compatibility mode are off by default.
+
 | Command | What it does |
 | --- | --- |
 | `/coco` | Open the per-group General dashboard; use `/coco doctor` for control health |
