@@ -583,8 +583,11 @@ before starting CoCo. Requires an App Server supporting experimental
 [`dynamicTools`](https://developers.openai.com/codex/app-server) (tested with
 0.180.0) and a model/provider accepting image and audio function results.
 Default off. In a new Telegram topic use `/start`, select a local folder and
-tap **Start Fresh** if the session picker appears. Typing the button label
-or sending `/start` in an already-bound topic does not retrofit old threads.
+tap **Start Fresh** if the session picker appears. In an already-bound local
+topic without the tool, authorized users can send `/start` and tap **Start
+Fresh** to create a new thread in the same folder. This preserves the old
+thread but does not copy its history. Typing the label does not switch
+threads. Active turns, queued work and running loops prevent switching.
 
 Attach an MP4, MOV, MKV or WebM and ask e.g. "What changed between 5s and
 8s? What did the speaker say then?" The active turn requests timestamped
