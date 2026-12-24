@@ -29,6 +29,7 @@ from telegram.constants import ChatAction
 from telegram.error import RetryAfter
 
 from ..markdown_v2 import convert_markdown
+from ..native_media import NativeAttachment
 from ..session import TopicOwnership, session_manager
 from ..telegram_memory import log_outgoing_edit
 from ..telemetry import emit_telemetry
@@ -100,6 +101,7 @@ class QueuedTopicInput:
     topic_ownership: TopicOwnership | None = None
     # Monotonic per-topic enqueue generation used by interrupt cleanup.
     generation: int = 0
+    attachment: NativeAttachment | None = None
 
     def legacy_tuple(self) -> tuple[str, int, int]:
         return (self.text, self.source_chat_id, self.source_message_id)
@@ -2180,6 +2182,7 @@ def enqueue_queued_topic_input(
     source_message_id: int,
     *,
     topic_ownership: TopicOwnership | None = None,
+    attachment: NativeAttachment | None = None,
 ) -> int:
     """Queue a /q input for dispatch after the current run completes.
 
@@ -2200,6 +2203,7 @@ def enqueue_queued_topic_input(
                 else capture_topic_ownership(user_id, thread_id, source_chat_id)
             ),
             generation=generation,
+            attachment=attachment,
         )
     )
     return len(bucket)
@@ -2213,6 +2217,7 @@ def prepend_queued_topic_input(
     source_message_id: int,
     *,
     topic_ownership: TopicOwnership | None = None,
+    attachment: NativeAttachment | None = None,
 ) -> int:
     """Put one /q item back at the front of the topic queue.
 
@@ -2234,6 +2239,7 @@ def prepend_queued_topic_input(
                 else capture_topic_ownership(user_id, thread_id, source_chat_id)
             ),
             generation=generation,
+            attachment=attachment,
         ),
     )
     return len(bucket)

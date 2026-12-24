@@ -179,6 +179,7 @@ from .handlers.looper import (
     start_looper,
     stop_looper,
 )
+from . import native_media
 from .handlers.message_queue import (
     capture_topic_ownership,
     cancel_topic_delivery,
@@ -6009,6 +6010,7 @@ async def _dispatch_next_queued_input(
             src_chat_id,
             src_message_id,
             topic_ownership=queued_item.topic_ownership,
+            attachment=queued_item.attachment,
         )
         raise
 
@@ -6061,6 +6063,8 @@ async def _dispatch_next_queued_input(
             text=queued_text,
             force_new_turn=True,
             dispatch_state=dispatch_state,
+            **({"structured_inputs": queued_item.attachment.inputs(queued_text),
+                "topic_ownership": queued_item.topic_ownership} if queued_item.attachment else {}),
         )
     except BaseException as exc:
         active_writer_exception = session_manager.is_codex_active_writer_error(exc)
@@ -6075,6 +6079,7 @@ async def _dispatch_next_queued_input(
                 src_chat_id,
                 src_message_id,
                 topic_ownership=queued_item.topic_ownership,
+                attachment=queued_item.attachment,
             )
         if isinstance(exc, asyncio.CancelledError):
             raise
@@ -6123,6 +6128,7 @@ async def _dispatch_next_queued_input(
                 src_chat_id,
                 src_message_id,
                 topic_ownership=queued_item.topic_ownership,
+                attachment=queued_item.attachment,
             )
         await sync_queued_topic_dock(
             bot,
@@ -10844,6 +10850,27 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     prompt = _pick_image_prompt(update.message.caption)
 
+    if (
+        config.session_provider == "codex"
+        and pending_steer_target is None
+        and (
+            session_manager.is_window_external_turn_active(wid)
+            or queued_topic_input_count(session_user_id, thread_id, chat_id)
+            or _is_queued_topic_drain_active(session_user_id, thread_id, chat_id)
+        )
+    ):
+        await _forward_topic_text_message(
+            message=update.message,
+            context=context,
+            user_id=user.id,
+            thread_id=thread_id,
+            chat_id=chat_id,
+            text=f"[Photo] {prompt}",
+            attachment=native_media.NativeAttachment("image", file_path),
+            attachment_owner=topic_ownership,
+        )
+        return
+
     await update.message.chat.send_action(ChatAction.TYPING)
     clear_status_msg_info(session_user_id, thread_id, chat_id)
 
@@ -11012,6 +11039,13 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     await message.chat.send_action(ChatAction.TYPING)
     if is_audio_document:
+        if native_media.audio_enabled() and (
+            suffix != ".webm" or (document.mime_type or "").lower().startswith("audio/")
+        ):
+            await _forward_native_audio(
+                message, context, user.id, thread_id, chat_id, topic_ownership, file_path
+            )
+            return
         prompt_text = _build_document_prompt(file_path=file_path, caption=message.caption)
         await _forward_topic_text_message(
             message=message,
@@ -11282,6 +11316,8 @@ async def _forward_topic_text_message(
     persist_response_mode: bool = True,
     anonymous_fallback: bool = False,
     pending_steer_target: _PendingDashboardSteerTarget | None = None,
+    attachment: native_media.NativeAttachment | None = None,
+    attachment_owner: TopicOwnership | None = None,
 ) -> _TopicTextForwardResult | None:
     """Forward one text prompt through the normal topic/session path.
 
@@ -11339,6 +11375,9 @@ async def _forward_topic_text_message(
             return
 
     if pending_steer_target is not None:
+        if attachment:
+            await safe_reply(message, "❌ Native attachments cannot be redirected.")
+            return
         return await _dispatch_pending_dashboard_steer(
             message=message,
             chat_id=chat_id,
@@ -11519,6 +11558,9 @@ async def _forward_topic_text_message(
         )
         return
 
+    if attachment and attachment_owner != topic_ownership:
+        await safe_reply(message, "❌ Topic changed. Resend the attachment.")
+        return
     if persist_response_mode:
         session_manager.set_topic_response_mode(
             user_id,
@@ -11636,6 +11678,7 @@ async def _forward_topic_text_message(
             source_chat_id,
             message.message_id,
             topic_ownership=topic_ownership,
+            **({"attachment": attachment} if attachment else {}),
         )
         await _set_hourglass_reaction(message)
         await sync_queued_topic_dock(
@@ -11689,6 +11732,7 @@ async def _forward_topic_text_message(
         window_id=wid,
         text=text,
         topic_ownership=topic_ownership,
+        **({"structured_inputs": attachment.inputs(text)} if attachment else {}),
     )
     if not success:
         await asyncio.gather(*ack_tasks, return_exceptions=True)
@@ -11713,6 +11757,7 @@ async def _forward_topic_text_message(
                 source_chat_id,
                 message.message_id,
                 topic_ownership=topic_ownership,
+                **({"attachment": attachment} if attachment else {}),
             )
             await _set_hourglass_reaction(message)
             await sync_queued_topic_dock(
@@ -11941,8 +11986,46 @@ async def _dispatch_coco_control_action(
     await _set_eyes_reaction(message)
 
 
+async def _forward_native_audio(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    thread_id: int | None,
+    chat_id: int | None,
+    owner: TopicOwnership | None,
+    path: Path,
+) -> None:
+    if not owner or thread_id in (None, GENERAL_TOPIC_THREAD_ID) or config.session_provider != "codex":
+        await safe_reply(message, "❌ Send audio directly to a bound local Codex topic.")
+        return
+    error = _remote_attachment_ingress_error(owner, attachment_type="audio")
+    if error:
+        await safe_reply(message, error)
+        return
+    if path.suffix.lower() not in {".wav", ".m4a", ".mp3", ".webm", ".ogg"}:
+        await safe_reply(message, "❌ Unsupported native audio format. Send WAV, MP3, M4A, OGG or WebM audio.")
+        return
+    try:
+        supported = await asyncio.to_thread(
+            native_media.supports_audio, codex_app_server_client._resolve_codex_binary()
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError):
+        await safe_reply(message, "❌ Codex audio schema check failed. No transcription used.")
+        return
+    if not supported:
+        await safe_reply(message, "❌ Codex lacks localAudio. Upgrade and restart. No transcription used.")
+        return
+    caption = (getattr(message, "caption", None) or "").strip()
+    await _forward_topic_text_message(
+        message=message, context=context, user_id=user_id, thread_id=thread_id,
+        chat_id=chat_id, text=f"[Audio] {caption or 'Listen to this recording and respond.'}",
+        attachment=native_media.NativeAttachment("audio", path),
+        attachment_owner=owner,
+    )
+
+
 async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle Telegram voice/audio messages with local transcription."""
+    """Handle Telegram voice and audio, with transcription the default."""
     chat = update.effective_chat
     if not _is_chat_allowed(chat):
         if update.message:
@@ -12043,6 +12126,19 @@ async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 return
             session_manager.set_group_chat_id(control.user_id, thread_id, chat_id)
             audio_session_user_id = control.user_id
+    native_owner = None
+    if native_media.audio_enabled():
+        if pending_steer_target or thread_id in (None, GENERAL_TOPIC_THREAD_ID):
+            await safe_reply(message, "❌ Send audio directly to a bound local Codex topic.")
+            return
+        native_owner = capture_topic_ownership(audio_session_user_id, thread_id, chat_id)
+        if not native_owner:
+            await safe_reply(message, "❌ Bind a local Codex topic before sending audio.")
+            return
+        error = _remote_attachment_ingress_error(native_owner, attachment_type="audio")
+        if error:
+            await safe_reply(message, error)
+            return
     selected_profile = get_default_transcription_profile()
 
     tg_file = await media.get_file()
@@ -12050,6 +12146,11 @@ async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if native_owner:
+        await _forward_native_audio(
+            message, context, user.id, thread_id, chat_id, native_owner, file_path
+        )
+        return
     bootstrap_handle = begin_transcription_bootstrap(profile=selected_profile)
     if bootstrap_handle is not None:
         await safe_reply(

@@ -370,6 +370,11 @@ that lineage while narrowing the scope to a Codex-first overlay.
 
 ## What It Actually Does
 
+Photos sent to a local Codex topic behind an external turn or pending queue
+stay attached to their captions. The in-memory queue preserves the attachment
+on pre-dispatch retries and drops stale work when the topic is rebound.
+Idle photos and explicit dashboard steering keep the existing photo bridge.
+
 ### 1. Per-topic app layer
 
 Each Telegram topic can have its own little stack of behavior.
@@ -502,6 +507,15 @@ folder, resume, worktree, and unbind flows remain available in named topics.
 Assistant commands like `/clear`, `/compact`, `/cost`, and `/help` are forwarded to Codex.
 
 ## Shell and Agent CLI
+
+Set `COCO_NATIVE_AUDIO=1` and restart to send Telegram voice notes, audio
+and audio documents as Codex `localAudio` in bound local topics. Supported
+formats: WAV, MP3, M4A, OGG and audio WebM. Unlike local transcription, this
+sends the original recording to the configured model provider and keeps the
+download for queued turns. Use a trusted audio-capable provider. CoCo checks
+both turn schemas at first use; restart after upgrading Codex. Unsupported
+inputs fail visibly instead of silently transcribing. Unset to restore the
+default transcription path.
 
 The Telegram slash surface is mirrored by a local CLI so agents and cron jobs
 can inspect or act on the currently bound topic without clicking through
