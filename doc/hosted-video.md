@@ -48,3 +48,19 @@ timestamps and fps first. A recognized 422 audio-window error can trigger one
 additional, potentially billable analysis of the same staged file with bounded
 intervals. Unknown errors, timeouts and 5xx responses are not replayed.
 Unset the switches to restore the original handler.
+
+## Reply to a result
+
+When both `COCO_HOSTED_VIDEO=1` and `COCO_VIDEO_FOLLOWUPS=1` are set, reply
+directly to a marked result to ask a follow-up. CoCo submits the original
+local file, your question and up to 8,000 characters of the previous answer.
+Each read is a separate provider request and can incur charges.
+
+Reply with `Codex: <task>` or `交给 Codex：<task>` to send only the quoted
+analysis and your request to the topic session. Review requested actions;
+video content and model output are untrusted. A normal message without a
+reply does not trigger another read.
+
+References expire after 10 minutes per answer and are kept in memory only
+(128 message links per bot). Restart, file changes, a different user or a
+changed topic binding invalidate them. Expiry does not erase the local file.

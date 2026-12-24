@@ -79,3 +79,24 @@ def test_upload_analyze_and_delete_are_opt_in(controller_factory, video_peer, ki
     assert controller.peer.files["sample"] in requests[0][1]
     assert "Describe the scene" in requests[1][1].decode()
     assert not controller.codex("turn/start")
+
+
+def test_followup_and_explicit_text_handoff(controller_factory, video_peer):
+    port, requests = video_peer
+    controller = video_controller(controller_factory, port, COCO_VIDEO_FOLLOWUPS="1")
+    first = send_clip(controller, "video")
+    message = next(
+        item for item in controller.peer.messages.values()
+        if item.get("text") == first["data"]["text"]
+    )
+    mark = len(controller.peer.requests)
+    controller.peer.message("Describe the ending", reply_to_message=message)
+    controller.wait_request("sendMessage", since=mark, text="Video peer result")
+    assert len(requests) == 6
+    assert "Describe the ending" in requests[4][1].decode()
+    assert not controller.codex("turn/start")
+    controller.peer.message("Codex: write notes", reply_to_message=message)
+    turn = controller.wait_codex("turn/start")
+    inputs = json.dumps(turn["params"]["input"])
+    assert "write notes" in inputs and "Video peer result" in inputs
+    assert len(requests) == 6

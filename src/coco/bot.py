@@ -168,7 +168,7 @@ from .handlers.autoresearch import (
     run_autoresearch_now,
     set_autoresearch_outcome,
 )
-from . import native_video
+from . import native_video, video_replies
 from .handlers.looper import (
     LOOPER_DEFAULT_INTERVAL_SECONDS,
     LOOPER_MAX_INTERVAL_SECONDS,
@@ -11166,11 +11166,22 @@ async def _hosted_video_reply(
     except RuntimeError as exc:
         await safe_reply(message, f"❌ {exc} No local frame extraction or transcription used.")
         return
+    link = None
+    source_chat = getattr(message, "chat_id", None)
+    if video_replies.enabled() and isinstance(source_chat, int):
+        scope = video_replies.Scope(user_id, source_chat, thread_id, owner)
+        try:
+            link = video_replies.Link.create(scope, path, result)
+        except (OSError, ValueError):
+            logger.warning("Video no longer available for follow-up")
+    header = video_replies.HEADER if link else "[Hosted video · standalone]"
     for offset in range(0, len(result), 3000):
         if capture_topic_ownership(user_id, thread_id, chat_id) != owner:
             await safe_reply(message, "❌ Topic changed during analysis. Result withheld.")
             return
-        await safe_reply(message, "[Hosted video · standalone]\n" + result[offset:offset + 3000])
+        sent = await safe_reply(message, header + "\n" + result[offset:offset + 3000])
+        if link and sent:
+            video_replies.remember(sent.message_id, link)
 
 
 async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -11665,6 +11676,28 @@ async def _forward_topic_text_message(
             command_handlers._render_goal_text(payload, prefix="✅ Goal updated."),
         )
         return
+
+    if (
+        video_replies.enabled()
+        and thread_id != GENERAL_TOPIC_THREAD_ID
+        and getattr(message, "text", None) == text
+        and getattr(message, "reply_to_message", None)
+    ):
+        scope = video_replies.Scope(caller_user_id, message.chat_id, thread_id, topic_ownership)
+        try:
+            link = video_replies.resolve(scope, message.reply_to_message)
+        except ValueError as exc:
+            await safe_reply(message, f"❌ {exc}")
+            return
+        if link:
+            question = video_replies.handoff_question(text)
+            if not question:
+                await _hosted_video_reply(
+                    message, context, user_id, thread_id, chat_id, topic_ownership,
+                    link.path, None, link.prompt(text, handoff=False),
+                )
+                return
+            text = link.prompt(question, handoff=True)
 
     queued_work_exists = bool(
         queued_topic_input_count(user_id, thread_id, chat_id) > 0

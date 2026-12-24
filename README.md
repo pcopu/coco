@@ -483,6 +483,11 @@ reader](doc/hosted-video.md) sends the full clip and caption to an explicitly
 configured Responses provider instead. It runs outside the Codex thread.
 The feature and its separate Sub2API compatibility mode are off by default.
 
+With `COCO_VIDEO_FOLLOWUPS=1`, directly reply to a marked analysis to ask
+another question. This reuploads the original file for a new paid read.
+Reply with `Codex: turn this analysis into a shot list` to pass only the
+analysis text and your task to the existing topic's Codex queue instead.
+
 | Command | What it does |
 | --- | --- |
 | `/coco` | Open the per-group General dashboard; use `/coco doctor` for control health |
