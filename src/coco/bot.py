@@ -47,6 +47,7 @@ from telegram.ext import (
     filters,
 )
 
+from . import dynamic_video
 from .codex_app_server import CodexAppServerError, codex_app_server_client
 from .config import config
 from .codex_trust import ensure_codex_project_trust
@@ -8204,6 +8205,90 @@ def _store_directory_session_picker_state(
     }
 
 
+def _may_refresh_video(user_id: int, chat_id: int, topic: int, owner: TopicOwnership) -> bool:
+    return (
+        dynamic_video.enabled()
+        and topic != GENERAL_TOPIC_THREAD_ID
+        and bool(owner.cwd and owner.codex_thread_id)
+        and is_user_allowed(user_id)
+        and config.is_group_allowed(chat_id)
+        and _can_user_rebind_session(
+            caller_user_id=user_id, owner_user_id=user_id, thread_id=topic,
+            chat_id=chat_id, window_id=owner.window_id,
+        )
+        and is_topic_ownership_current(user_id, topic, chat_id, owner)
+        and not _remote_attachment_ingress_error(owner, attachment_type="video")
+        and Path(owner.cwd).is_dir()
+        and is_within_browse_root(Path(owner.cwd), config.resolve_browse_root_for_chat(chat_id))
+    )
+
+
+def _fresh_video_idle(user_id: int, chat_id: int, topic: int, owner: TopicOwnership) -> bool:
+    return not (
+        session_manager._get_window_send_lock(owner.window_id).locked()
+        or session_manager.is_window_external_turn_active(owner.window_id)
+        or session_manager.get_window_codex_active_turn_id(owner.window_id)
+        or codex_app_server_client.is_turn_in_progress(owner.codex_thread_id)
+        or queued_topic_input_count(user_id, topic, chat_id)
+        or _is_queued_topic_drain_active(user_id, topic, chat_id)
+        or get_looper_state(user_id=user_id, thread_id=topic, chat_id=chat_id)
+        or get_autoresearch_state(user_id, topic, chat_id)
+    )
+
+
+async def _offer_fresh_video(message, context, user_id, chat_id, topic, owner) -> bool:
+    if context.user_data is None or not _may_refresh_video(user_id, chat_id, topic, owner):
+        return False
+    if await dynamic_video.supported(owner.codex_thread_id, config.sessions_path):
+        return False
+    token = secrets.token_urlsafe(12)
+    context.user_data[f"fresh_video:{chat_id}:{topic}"] = (
+        token, user_id, owner, time.monotonic() + 300,
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Start Fresh · Enable video", callback_data=f"fv:{token}")
+    ]])
+    await safe_reply(
+        message,
+        "Topic is already bound to a thread without inspect_clip.\n"
+        "Start Fresh creates a new thread in this topic and directory. The previous history is kept but not copied. "
+        "No change until you tap the button. It expires in five minutes.",
+        reply_markup=keyboard,
+    )
+    return True
+
+
+async def _refresh_video_topic(query, context, user_id, chat_id, topic) -> None:
+    key = f"fresh_video:{chat_id}:{topic}"
+    offer = (context.user_data or {}).get(key)
+    if (
+        not offer or not chat_id or not topic or query.data != f"fv:{offer[0]}"
+        or offer[1] != user_id or time.monotonic() >= offer[3]
+        or not _may_refresh_video(user_id, chat_id, topic, offer[2])
+    ):
+        await query.answer("This session or button changed. Send /start again.", show_alert=True)
+        return
+    owner = offer[2]
+    if not _fresh_video_idle(user_id, chat_id, topic, owner):
+        await query.answer("Wait for active and queued work to finish. Stop loops or auto research first.", show_alert=True)
+        return
+    context.user_data.pop(key)
+    await query.answer("Creating a fresh thread…")
+    machine_id, machine_name = _local_machine_identity()
+    ok, _, _ = await _bind_selected_folder_to_topic(
+        user_id=user_id, chat_id=chat_id, pending_thread_id=topic,
+        machine_id=machine_id, machine_name=machine_name,
+        selected_path=owner.cwd, window_name=Path(owner.cwd).name or "codex",
+        expected_owner=owner,
+    )
+    await safe_edit(
+        query,
+        "✅ New thread created with inspect_clip. Send the video again."
+        if ok else "No switch made. Check topic activity and permissions, then retry /start.",
+        reply_markup=None,
+    )
+
+
 async def _bind_selected_folder_to_topic(
     *,
     user_id: int,
@@ -8214,6 +8299,7 @@ async def _bind_selected_folder_to_topic(
     selected_path: str,
     window_name: str,
     resume_thread_id: str = "",
+    expected_owner: TopicOwnership | None = None,
 ) -> tuple[bool, str, str]:
     """Create a folder binding, optionally by resuming an existing Codex thread."""
     selected_model = ""
@@ -8234,6 +8320,9 @@ async def _bind_selected_folder_to_topic(
     state = session_manager.get_window_state(created_wid)
     state.cwd = selected_path
     state.window_name = window_name
+    if expected_owner is not None:
+        state.approval_mode = session_manager.get_window_approval_mode(expected_owner.window_id)
+        state.mention_only = session_manager.get_window_mention_only(expected_owner.window_id)
 
     resumed_turn_id = ""
     success = True
@@ -8317,6 +8406,13 @@ async def _bind_selected_folder_to_topic(
         )
         return False, f"Failed to start app-server session: {e}", ""
 
+    if expected_owner is not None and (
+        not chat_id or not pending_thread_id
+        or not await dynamic_video.supported(codex_thread_id, config.sessions_path)
+        or not _may_refresh_video(user_id, chat_id, pending_thread_id, expected_owner)
+        or not _fresh_video_idle(user_id, chat_id, pending_thread_id, expected_owner)
+    ):
+        return False, "Topic changed while creating a fresh thread.", ""
     session_manager.mark_window_pending_session_start_reason(
         created_wid,
         "resume" if resume_thread_id else "fresh_start",
@@ -11011,6 +11107,13 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if dynamic_video.enabled() and is_video_document and (
+        suffix != ".webm" or (document.mime_type or "").lower().startswith("video/")
+    ):
+        await _forward_local_clip(
+            message, context, user.id, thread_id, chat_id, topic_ownership, file_path, pending_steer_target
+        )
+        return
     if is_audio_document:
         prompt_text = _build_document_prompt(file_path=file_path, caption=message.caption)
         await _forward_topic_text_message(
@@ -11133,6 +11236,21 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def _forward_local_clip(
+    message, context, user_id: int, thread_id: int | None, chat_id: int | None,
+    owner: TopicOwnership | None, path: Path, steer_target,
+) -> None:
+    if steer_target or not owner or thread_id in (None, GENERAL_TOPIC_THREAD_ID) or not chat_id:
+        await safe_reply(message, "❌ Send the video directly to a bound local Codex topic.")
+        return
+    caption = (message.caption or "").strip()
+    await _forward_topic_text_message(
+        message=message, context=context, user_id=user_id, thread_id=thread_id,
+        chat_id=chat_id, text=f"[Video] {caption or 'Describe this video.'}",
+        local_clip=(path, owner),
+    )
+
+
 async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle Telegram videos by saving locally and forwarding a path hint."""
     chat = update.effective_chat
@@ -11246,6 +11364,11 @@ async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await tg_file.download_to_drive(file_path)
 
     await message.chat.send_action(ChatAction.TYPING)
+    if dynamic_video.enabled():
+        await _forward_local_clip(
+            message, context, user.id, thread_id, chat_id, topic_ownership, file_path, pending_steer_target
+        )
+        return
     prompt_text = _build_video_prompt(file_path=file_path, caption=message.caption)
     await _forward_topic_text_message(
         message=message,
@@ -11278,6 +11401,7 @@ async def _forward_topic_text_message(
     thread_id: int | None,
     chat_id: int | None,
     text: str,
+    local_clip: tuple[Path, TopicOwnership] | None = None,
     response_mode: str = "text",
     persist_response_mode: bool = True,
     anonymous_fallback: bool = False,
@@ -11304,6 +11428,9 @@ async def _forward_topic_text_message(
         return
 
     caller_user_id = user_id
+    if local_clip and (pending_steer_target is not None or thread_id == GENERAL_TOPIC_THREAD_ID):
+        await safe_reply(message, "❌ Local video requests cannot be redirected.")
+        return
 
     pending_steer = (
         context.user_data.get("_coco_dashboard_steer")
@@ -11586,6 +11713,32 @@ async def _forward_topic_text_message(
                 thread_id,
                 wid,
             )
+            return
+
+    if local_clip:
+        path, owner = local_clip
+        codex_id = owner.codex_thread_id
+        if (
+            owner != topic_ownership or chat_id is None or caller_user_id != user_id
+            or _remote_attachment_ingress_error(owner, attachment_type="video")
+            or session_manager.find_users_for_codex_thread(codex_id) != [(user_id, chat_id, wid, thread_id)]
+        ):
+            await safe_reply(message, "❌ Video reads require a single local binding. Please resend.")
+            return
+        if not await dynamic_video.supported(codex_id, config.sessions_path):
+            await safe_reply(
+                message,
+                "This thread has no inspect_clip tool. Send /start and tap Start Fresh "
+                "if offered, or create a new topic and select a local folder.",
+            )
+            return
+        try:
+            text = await dynamic_video.attach(dynamic_video.Scope(user_id, chat_id, thread_id, owner), path, text)
+        except (OSError, ValueError, TimeoutError, RuntimeError):
+            await safe_reply(message, "❌ Could not inspect this video. Check the file and container format.")
+            return
+        if not is_topic_ownership_current(user_id, thread_id, chat_id, owner):
+            await safe_reply(message, "❌ Topic changed during video inspection. Please resend.")
             return
 
     direct_goal_action, direct_goal_text = _parse_direct_goal_request(text)
@@ -12833,6 +12986,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     # messages with message_thread_id. Do NOT remove — see session.py docs.
     cb_thread_id = _get_thread_id(update)
     cb_chat_id = _group_chat_id(chat)
+    if data.startswith("fv:"):
+        await _refresh_video_topic(query, context, user.id, cb_chat_id, cb_thread_id)
+        return
     reserved_general = bool(
         cb_thread_id == GENERAL_TOPIC_THREAD_ID
         and int(cb_chat_id or 0)
@@ -17040,6 +17196,24 @@ async def _handle_codex_app_server_request(
 ) -> dict[str, object] | None:
     """Handle app-server request callbacks (approvals, request_user_input)."""
     thread_id = params.get("threadId")
+    if method == "item/tool/call" and params.get("tool") == dynamic_video.TOOL:
+        if source_machine_id or not isinstance(thread_id, str) or not thread_id:
+            return dynamic_video.failure("Video reads require a local Codex thread.")
+
+        def authorized(clip: dynamic_video.Clip) -> bool:
+            scope = clip.scope
+            owner = scope.owner
+            return (
+                is_user_allowed(scope.sender)
+                and config.is_group_allowed(scope.chat)
+                and not _remote_attachment_ingress_error(owner, attachment_type="video")
+                and is_topic_ownership_current(scope.sender, scope.thread, scope.chat, owner)
+                and session_manager.find_users_for_codex_thread(thread_id)
+                == [(scope.sender, scope.chat, owner.window_id, scope.thread)]
+                and codex_app_server_client.get_active_turn_id(thread_id) == params.get("turnId")
+            )
+
+        return await dynamic_video.handle(params, authorized)
     bindings = (
         _find_codex_thread_bindings_for_source(
             thread_id,

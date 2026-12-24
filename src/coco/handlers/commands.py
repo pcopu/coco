@@ -284,6 +284,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         if binding and (binding.codex_thread_id or binding.cwd):
             display = binding.display_name or session_manager.get_display_name(wid)
+            if dynamic_video.enabled() and chat_id is not None:
+                owner = capture_topic_ownership(user.id, thread_id, chat_id)
+                if owner and await bot._offer_fresh_video(
+                    update.message, context, user.id, chat_id, thread_id, owner
+                ):
+                    return
             await safe_reply(
                 update.message,
                 f"✅ Topic is already bound to `{display}`\n"

@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from . import dynamic_video
 from .config import config
 from .utils import atomic_write_json, coco_dir, codex_home, env_alias
 
@@ -433,6 +434,7 @@ class CodexAppServerClient:
             self._pending.pop(key, None)
 
         self._active_turns.clear()
+        dynamic_video.clear_budgets()
         self._thread_token_usage.clear()
         self._initialized = False
         self._server_user_agent = ""
@@ -1556,6 +1558,8 @@ class CodexAppServerClient:
                     st = turn.get("status")
                     status = st if isinstance(st, str) else ""
                 if status != "inProgress":
+                    if isinstance(turn, dict) and isinstance(turn.get("id"), str):
+                        dynamic_video.finish(thread_id, turn["id"])
                     self._active_turns.pop(thread_id, None)
             return
 
@@ -2097,7 +2101,13 @@ class CodexAppServerClient:
             params["reasoningEffort"] = effort
         if service_tier:
             params["serviceTier"] = service_tier
+        if dynamic_video.enabled():
+            params["dynamicTools"] = [dynamic_video.spec()]
         result = await self.request("thread/start", params, timeout=30.0)
+        if "dynamicTools" in params and isinstance(result, dict):
+            thread = result.get("thread")
+            if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+                dynamic_video.remember(thread["id"])
         return result if isinstance(result, dict) else {}
 
     async def thread_fork(
