@@ -370,6 +370,11 @@ that lineage while narrowing the scope to a Codex-first overlay.
 
 ## What It Actually Does
 
+Photos sent to a local Codex topic behind an external turn or pending queue
+stay attached to their captions. The in-memory queue preserves the attachment
+on pre-dispatch retries and drops stale work when the topic is rebound.
+Idle photos and explicit dashboard steering keep the existing photo bridge.
+
 ### 1. Per-topic app layer
 
 Each Telegram topic can have its own little stack of behavior.
