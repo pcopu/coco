@@ -453,6 +453,15 @@ system.
 No. The safer flow is to create the bot, collect your user/group IDs, run
 `coco init`, and only then add the bot to the approved supergroup.
 
+### Can Codex see images sent as Telegram files?
+
+By default, CoCo sends the caption and a local file path. Set
+`COCO_NATIVE_IMAGE_DOCUMENTS=1` and restart CoCo to send JPG, JPEG, and PNG
+files through the same image bridge as Telegram photos in locally bound Codex
+topics. In mention-only mode, include the bot's @username in the caption.
+Other image formats and pending dashboard steers keep the path-based behavior.
+Remote sessions still reject attachments.
+
 ### Does CoCo work across multiple machines?
 
 Yes. One controller can stay Telegram-facing while agent machines sit behind

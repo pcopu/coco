@@ -11038,6 +11038,40 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if is_image_document:
         prompt_text = _pick_image_prompt(message.caption)
+        if (
+            env_alias("COCO_NATIVE_IMAGE_DOCUMENTS") == "1"
+            and suffix in {".jpg", ".jpeg", ".png"}
+            and config.session_provider == "codex"
+            and pending_steer_target is None
+            and thread_id is not None
+            and topic_ownership is not None
+            and topic_ownership.window_id
+            and (topic_ownership.codex_thread_id or topic_ownership.cwd)
+        ):
+            window_id = topic_ownership.window_id
+            if session_manager.get_window_mention_only(window_id) and not _text_mentions_bot_username(
+                message.caption or "", _resolve_bot_username(context)
+            ):
+                return
+            if not is_topic_ownership_current(session_user_id, thread_id, chat_id, topic_ownership):
+                await safe_reply(message, "❌ The topic binding changed before the image could be sent.")
+                return
+            clear_status_msg_info(session_user_id, thread_id, chat_id)
+            asyncio.create_task(
+                _run_photo_bridge_task(
+                    bot=context.bot,
+                    user_id=session_user_id,
+                    thread_id=thread_id,
+                    chat_id=chat_id,
+                    window_id=window_id,
+                    image_path=file_path,
+                    prompt=prompt_text,
+                    topic_ownership=topic_ownership,
+                )
+            )
+            await _set_eyes_reaction(message)
+            return
+
         text_to_send = f"{prompt_text}\n\n(image attached: {file_path})"
         await _forward_topic_text_message(
             message=message,
